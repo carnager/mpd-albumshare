@@ -1,0 +1,18 @@
+[Unit]
+Description=albumshare API server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/albumshare/albumshare-api.env
+ExecStart=%h/.local/bin/albumshare-api
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target
