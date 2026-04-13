@@ -13,14 +13,23 @@ import (
 func main() {
 	selectorFlag := flag.String("selector", "auto", "selection UI: auto, rofi, or fzf")
 	fzfFlag := flag.Bool("fzf", false, "use fzf for selection")
+	artistFlag := flag.String("artist", "", "album artist to use without interactive artist selection")
+	albumFlag := flag.String("album", "", "album name to use without interactive album selection")
+	dateFlag := flag.String("date", "", "release date or year to use without interactive album selection")
 	flag.Parse()
 
 	selectorMode, err := selectorModeFromFlags(*selectorFlag, *fzfFlag)
 	if err != nil {
 		failf("%v", err)
 	}
+	if err := validateAlbumFlags(*artistFlag, *albumFlag, *dateFlag); err != nil {
+		failf("%v", err)
+	}
 
-	cfg := albumshare.LoadClientConfig()
+	cfg, err := albumshare.LoadClientConfig()
+	if err != nil {
+		failf("load client config: %v", err)
+	}
 
 	fmt.Println("--- Local MPD Album Selector ---")
 
@@ -38,7 +47,7 @@ func main() {
 		failf("no artists found in MPD library")
 	}
 
-	artist, err := albumshare.ChooseItem("Select an Artist", artists, selectorMode)
+	artist, err := resolveArtist(artists, *artistFlag, selectorMode)
 	if err != nil {
 		handleSelectionExit(err, "artist")
 	}
@@ -51,19 +60,9 @@ func main() {
 		failf("no albums found for artist %q", artist)
 	}
 
-	albumLabels := make([]string, 0, len(albumChoices))
-	for _, choice := range albumChoices {
-		albumLabels = append(albumLabels, choice.Label)
-	}
-
-	albumLabel, err := albumshare.ChooseItem(fmt.Sprintf("Select Album for %s", artist), albumLabels, selectorMode)
+	selectedAlbum, err := resolveAlbumChoice(albumChoices, artist, *albumFlag, *dateFlag, selectorMode)
 	if err != nil {
 		handleSelectionExit(err, "album")
-	}
-
-	selectedAlbum, ok := findAlbumChoice(albumChoices, albumLabel)
-	if !ok {
-		failf("selected album %q was not found in the available choices", albumLabel)
 	}
 
 	files, err := mpdClient.AlbumFiles(artist, selectedAlbum.AlbumName, selectedAlbum.Date)
@@ -114,6 +113,101 @@ func findAlbumChoice(choices []albumshare.AlbumChoice, label string) (albumshare
 		}
 	}
 	return albumshare.AlbumChoice{}, false
+}
+
+func resolveArtist(artists []string, requested string, selectorMode albumshare.SelectorMode) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return albumshare.ChooseItem("Select an Artist", artists, selectorMode)
+	}
+
+	for _, artist := range artists {
+		if strings.EqualFold(strings.TrimSpace(artist), requested) {
+			return artist, nil
+		}
+	}
+
+	return "", fmt.Errorf("artist %q not found in MPD library", requested)
+}
+
+func resolveAlbumChoice(choices []albumshare.AlbumChoice, artist, requestedAlbum, requestedDate string, selectorMode albumshare.SelectorMode) (albumshare.AlbumChoice, error) {
+	requestedAlbum = strings.TrimSpace(requestedAlbum)
+	requestedDate = normalizeRequestedDate(requestedDate)
+
+	switch {
+	case requestedAlbum == "" && requestedDate == "":
+		return chooseAlbumInteractively(choices, artist, selectorMode)
+	case requestedAlbum == "":
+		return albumshare.AlbumChoice{}, fmt.Errorf("use --date together with --album")
+	default:
+		return findRequestedAlbumChoice(choices, artist, requestedAlbum, requestedDate)
+	}
+}
+
+func chooseAlbumInteractively(choices []albumshare.AlbumChoice, artist string, selectorMode albumshare.SelectorMode) (albumshare.AlbumChoice, error) {
+	albumLabels := make([]string, 0, len(choices))
+	for _, choice := range choices {
+		albumLabels = append(albumLabels, choice.Label)
+	}
+
+	albumLabel, err := albumshare.ChooseItem(fmt.Sprintf("Select Album for %s", artist), albumLabels, selectorMode)
+	if err != nil {
+		return albumshare.AlbumChoice{}, err
+	}
+
+	selectedAlbum, ok := findAlbumChoice(choices, albumLabel)
+	if !ok {
+		return albumshare.AlbumChoice{}, fmt.Errorf("selected album %q was not found in the available choices", albumLabel)
+	}
+	return selectedAlbum, nil
+}
+
+func findRequestedAlbumChoice(choices []albumshare.AlbumChoice, artist, requestedAlbum, requestedDate string) (albumshare.AlbumChoice, error) {
+	matches := make([]albumshare.AlbumChoice, 0)
+	for _, choice := range choices {
+		if !strings.EqualFold(strings.TrimSpace(choice.AlbumName), requestedAlbum) {
+			continue
+		}
+		if requestedDate != "" && normalizeRequestedDate(choice.Date) != requestedDate {
+			continue
+		}
+		matches = append(matches, choice)
+	}
+
+	switch len(matches) {
+	case 0:
+		if requestedDate == "" {
+			return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q not found in MPD library", requestedAlbum, artist)
+		}
+		return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q with date %q not found in MPD library", requestedAlbum, artist, requestedDate)
+	case 1:
+		return matches[0], nil
+	default:
+		available := make([]string, 0, len(matches))
+		for _, match := range matches {
+			available = append(available, match.Label)
+		}
+		return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q is ambiguous; pass --date to choose one of: %s", requestedAlbum, artist, strings.Join(available, ", "))
+	}
+}
+
+func validateAlbumFlags(artist, album, date string) error {
+	artist = strings.TrimSpace(artist)
+	album = strings.TrimSpace(album)
+	date = strings.TrimSpace(date)
+
+	if artist == "" && (album != "" || date != "") {
+		return fmt.Errorf("use --album and --date only together with --artist")
+	}
+	return nil
+}
+
+func normalizeRequestedDate(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) >= 4 {
+		return value[:4]
+	}
+	return value
 }
 
 func handleSelectionExit(err error, noun string) {

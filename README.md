@@ -54,6 +54,8 @@ It:
 
 The client does not copy files itself. It only talks to MPD and the HTTP API.
 
+On first run, if the client config file does not exist yet, the client creates it interactively.
+
 ## Build
 
 ```sh
@@ -97,6 +99,12 @@ export ALBUMSHARE_PUBLIC_ROOT_URL=https://example.com/downloads
 ./albumshare-api
 ```
 
+About `ALBUMSHARE_BIND_ADDR`:
+
+- `:6600` means "listen on port 6600 on all interfaces"
+- `127.0.0.1:6600` means "listen only on localhost"
+- `0.0.0.0:6600` is the explicit IPv4 form of "all interfaces"
+
 With those values, generated archives end up under:
 
 ```text
@@ -117,11 +125,27 @@ Run with automatic picker selection:
 ./albumshare-client
 ```
 
+If `~/.config/albumshare/client.env` does not exist yet, the client will ask for:
+
+- API host
+- API port
+- MPD address
+
+and then write that file for future runs.
+
 Force `fzf`:
 
 ```sh
 ./albumshare-client --fzf
 ```
+
+Skip the pickers entirely:
+
+```sh
+./albumshare-client --artist "Album Artist" --album "Album Name" --date "1999"
+```
+
+You can also provide only `--artist` and still pick the album interactively.
 
 Or choose explicitly:
 
@@ -138,6 +162,13 @@ Selector behavior:
 - `fzf`: force `fzf`
 
 In `auto` mode, if `rofi` is selected but not installed, the client falls back to `fzf`.
+
+Argument behavior:
+
+- `--artist` skips artist selection when it matches an MPD album artist
+- `--artist` + `--album` + `--date` skips both selection steps
+- `--date` currently matches by year, so `1999-09-14` and `1999` are treated the same
+- if the same artist has multiple albums with the same name, `--date` is required to disambiguate
 
 ## API Example
 
@@ -169,6 +200,12 @@ Example response:
 
 ### Client
 
+The client stores its persistent config in:
+
+- `~/.config/albumshare/client.env`
+
+Environment variables still override the file.
+
 - `ALBUMSHARE_API_HOST`
   Default: `localhost`
 
@@ -185,6 +222,7 @@ Example response:
 
 - `ALBUMSHARE_BIND_ADDR`
   Default: `:6600`
+  This means "listen on all interfaces on port 6600".
 
 - `ALBUMSHARE_SSH_HOST`
   Default: `music-host`
