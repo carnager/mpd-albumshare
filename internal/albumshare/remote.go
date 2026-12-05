@@ -2,18 +2,19 @@ package albumshare
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/pkg/sftp"
 )
 
 func ProcessShareRequest(ctx context.Context, cfg APIConfig, req ShareAlbumRequest, logger *log.Logger) (string, error) {
@@ -28,7 +29,7 @@ func ProcessShareRequest(ctx context.Context, cfg APIConfig, req ShareAlbumReque
 	artistDir := filepath.Join(cfg.LocalAlbumBaseDir, sanitizedArtist)
 	localAlbumDir := filepath.Join(artistDir, sanitizedAlbum)
 	archivePath := filepath.Join(artistDir, archiveName)
-	remoteAlbumDir := path.Join(cfg.SSHPath, strings.TrimPrefix(filepath.ToSlash(req.CommonDir), "/"))
+	albumPath := path.Join(cfg.ResticLibrary, path.Clean("/"+filepath.ToSlash(req.CommonDir)))
 
 	logger.Printf("preparing local directory %s", localAlbumDir)
 	if err := os.RemoveAll(localAlbumDir); err != nil {
@@ -45,14 +46,8 @@ func ProcessShareRequest(ctx context.Context, cfg APIConfig, req ShareAlbumReque
 		return "", fmt.Errorf("remove existing archive: %w", err)
 	}
 
-	logger.Printf("copying remote album from %s:%s", cfg.SSHHost, remoteAlbumDir)
-	remoteFS, err := OpenRemoteFS(cfg.SSHHost)
-	if err != nil {
-		return "", err
-	}
-	defer remoteFS.Close()
-
-	if err := copyRemoteTree(ctx, remoteFS.SFTP, remoteAlbumDir, localAlbumDir); err != nil {
+	logger.Printf("restoring %s from %s", albumPath, cfg.ResticRepository)
+	if err := restoreAlbum(ctx, cfg, albumPath, localAlbumDir); err != nil {
 		return "", err
 	}
 
@@ -71,85 +66,49 @@ func ProcessShareRequest(ctx context.Context, cfg APIConfig, req ShareAlbumReque
 	return publicBase + "/" + artistSegment + "/" + archiveSegment, nil
 }
 
-func copyRemoteTree(ctx context.Context, client *sftp.Client, remoteRoot, localRoot string) error {
-	info, err := client.Stat(remoteRoot)
-	if err != nil {
-		return fmt.Errorf("stat remote root %q: %w", remoteRoot, err)
+// restoreAlbum puts albumPath, as the chosen snapshot holds it, into dir.
+func restoreAlbum(ctx context.Context, cfg APIConfig, albumPath, dir string) error {
+	args := []string{"restore", "--target", dir}
+	if cfg.ResticHost != "" {
+		args = append(args, "--host", cfg.ResticHost)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("remote path %q is not a directory", remoteRoot)
+	if cfg.ResticTag != "" {
+		args = append(args, "--tag", cfg.ResticTag)
 	}
+	if os.Getenv("RESTIC_PASSWORD") == "" && os.Getenv("RESTIC_PASSWORD_FILE") == "" && os.Getenv("RESTIC_PASSWORD_COMMAND") == "" {
+		// music-backup's repository has no password.
+		args = append(args, "--insecure-no-password")
+	}
+	// snapshot:subfolder restores the folder's contents straight into dir.
+	args = append(args, cfg.ResticSnapshot+":"+albumPath)
 
-	walker := client.Walk(remoteRoot)
-	for walker.Step() {
-		if err := walker.Err(); err != nil {
-			return fmt.Errorf("walk remote path %q: %w", walker.Path(), err)
+	cmd := exec.CommandContext(ctx, "restic", args...)
+	cmd.Env = append(os.Environ(), "RESTIC_REPOSITORY="+cfg.ResticRepository)
+	// Interrupted, restic can release its lock.
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 30 * time.Second
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
 		}
+		return fmt.Errorf("restic restore %q: %s", albumPath, msg)
+	}
 
-		relPath, err := remoteRelativePath(remoteRoot, walker.Path())
-		if err != nil {
-			return fmt.Errorf("compute relative path for %q: %w", walker.Path(), err)
+	files := 0
+	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			files++
 		}
-		if relPath == "." {
-			continue
-		}
-
-		localPath := filepath.Join(localRoot, filepath.FromSlash(relPath))
-		mode := walker.Stat().Mode()
-
-		switch {
-		case walker.Stat().IsDir():
-			if err := os.MkdirAll(localPath, mode.Perm()); err != nil {
-				return fmt.Errorf("create local directory %q: %w", localPath, err)
-			}
-		case mode&os.ModeSymlink != 0:
-			target, err := client.ReadLink(walker.Path())
-			if err != nil {
-				return fmt.Errorf("read symlink %q: %w", walker.Path(), err)
-			}
-			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-				return fmt.Errorf("create parent for symlink %q: %w", localPath, err)
-			}
-			if err := os.Symlink(target, localPath); err != nil {
-				return fmt.Errorf("create symlink %q: %w", localPath, err)
-			}
-		case mode.IsRegular():
-			if err := copyRemoteFile(client, walker.Path(), localPath, mode.Perm(), walker.Stat().ModTime()); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("unsupported remote file mode %s for %q", mode.String(), walker.Path())
-		}
-	}
-
-	return nil
-}
-
-func copyRemoteFile(client *sftp.Client, remotePath, localPath string, perm os.FileMode, modTime time.Time) error {
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return fmt.Errorf("create parent for %q: %w", localPath, err)
-	}
-
-	src, err := client.Open(remotePath)
-	if err != nil {
-		return fmt.Errorf("open remote file %q: %w", remotePath, err)
-	}
-	defer src.Close()
-
-	dst, err := os.OpenFile(localPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
-	if err != nil {
-		return fmt.Errorf("create local file %q: %w", localPath, err)
-	}
-	defer dst.Close()
-
-	if _, err := io.Copy(dst, src); err != nil {
-		return fmt.Errorf("copy remote file %q: %w", remotePath, err)
-	}
-	if err := os.Chtimes(localPath, modTime, modTime); err != nil {
-		return fmt.Errorf("set times on %q: %w", localPath, err)
+		return nil
+	})
+	if files == 0 {
+		return fmt.Errorf("no files under %q in the backup — the album moved, or is newer than the snapshot", albumPath)
 	}
 	return nil
 }
@@ -214,17 +173,4 @@ func createTarArchive(archivePath, sourceDir string) error {
 		}
 		return nil
 	})
-}
-
-func remoteRelativePath(root, full string) (string, error) {
-	root = strings.TrimSuffix(path.Clean(root), "/")
-	full = path.Clean(full)
-	if full == root {
-		return ".", nil
-	}
-	prefix := root + "/"
-	if !strings.HasPrefix(full, prefix) {
-		return "", fmt.Errorf("%q is not under %q", full, root)
-	}
-	return strings.TrimPrefix(full, prefix), nil
 }

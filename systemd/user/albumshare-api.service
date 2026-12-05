@@ -10,9 +10,9 @@ ExecStart=%h/.local/bin/albumshare-api
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
-ProtectHome=read-only
+# No PrivateTmp=/Protect*=: in a user unit they need a user namespace, in
+# which root's files belong to nobody, and ssh (run by restic for an sftp:
+# repository) then refuses /etc/ssh/ssh_config.d.
 
 [Install]
 WantedBy=default.target

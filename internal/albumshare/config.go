@@ -12,21 +12,27 @@ const DefaultHTTPTimeoutSeconds = 300
 const ShareAlbumAPIPath = "/api/share_album"
 const DefaultClientAPIHost = "localhost"
 const DefaultClientAPIPort = "6600"
-const DefaultClientMPDAddr = "localhost:6600"
 const ClientConfigFileName = "client.env"
 
 type ClientConfig struct {
 	APIURL  string
 	APIHost string
 	APIPort string
-	MPDAddr string
-	Path    string
+	// A Melody engine: a unix socket path, or host:port over TCP.
+	EngineAddr     string
+	EnginePassword string
+	Path           string
 }
 
 type APIConfig struct {
-	BindAddr          string
-	SSHHost           string
-	SSHPath           string
+	BindAddr string
+	// The music-backup restic repository, and where in its snapshots the
+	// library is.
+	ResticRepository  string
+	ResticLibrary     string
+	ResticSnapshot    string
+	ResticHost        string
+	ResticTag         string
 	ShareFolder       string
 	LocalAlbumBaseDir string
 	PublicBaseURL     string
@@ -61,30 +67,75 @@ func LoadClientConfig() (ClientConfig, error) {
 		apiURL = "http://" + apiHost + ":" + apiPort + ShareAlbumAPIPath
 	}
 
+	engineAddr := firstNonEmpty(
+		os.Getenv("ALBUMSHARE_ENGINE_ADDR"),
+		fileValues["ALBUMSHARE_ENGINE_ADDR"],
+		DefaultClientEngineAddr(),
+	)
+	enginePassword, err := loadEnginePassword(fileValues)
+	if err != nil {
+		return ClientConfig{}, err
+	}
+
 	return ClientConfig{
-		APIURL:  apiURL,
-		APIHost: apiHost,
-		APIPort: apiPort,
-		MPDAddr: firstNonEmpty(
-			strings.TrimSpace(os.Getenv("ALBUMSHARE_MPD_ADDR")),
-			fileValues["ALBUMSHARE_MPD_ADDR"],
-			DefaultClientMPDAddr,
-		),
-		Path: configPath,
+		APIURL:         apiURL,
+		APIHost:        apiHost,
+		APIPort:        apiPort,
+		EngineAddr:     engineAddr,
+		EnginePassword: enginePassword,
+		Path:           configPath,
 	}, nil
 }
 
+// The engine on this computer, as Trackknife starts it.
+func DefaultClientEngineAddr() string {
+	runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	if runtimeDir == "" {
+		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	return filepath.Join(runtimeDir, "melodyd.sock")
+}
+
+// The engine's password: given, or the first line of a file.
+func loadEnginePassword(fileValues map[string]string) (string, error) {
+	if password := firstNonEmpty(os.Getenv("ALBUMSHARE_ENGINE_PASSWORD"), fileValues["ALBUMSHARE_ENGINE_PASSWORD"]); password != "" {
+		return password, nil
+	}
+	path := firstNonEmpty(os.Getenv("ALBUMSHARE_ENGINE_PASSWORD_FILE"), fileValues["ALBUMSHARE_ENGINE_PASSWORD_FILE"])
+	if path == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read engine password file: %w", err)
+	}
+	line, _, _ := strings.Cut(string(content), "\n")
+	password := strings.TrimRight(line, " \r")
+	if password == "" {
+		return "", fmt.Errorf("no password in %s", path)
+	}
+	return password, nil
+}
+
 func LoadAPIConfig() APIConfig {
-	sshHost := getenv("ALBUMSHARE_SSH_HOST", getenv("ALBUMSHARE_SSH_TARGET", "music-host"))
-	sshPath := getenv("ALBUMSHARE_SSH_PATH", getenv("ALBUMSHARE_REMOTE_ROOT", "/srv/music"))
 	shareFolder := getenv("ALBUMSHARE_SHARE_FOLDER", "albums")
 	localShareRoot := getenv("ALBUMSHARE_LOCAL_SHARE_ROOT", "/var/lib/albumshare/public")
 	publicRootURL := getenv("ALBUMSHARE_PUBLIC_ROOT_URL", "https://example.com/downloads")
 
 	return APIConfig{
 		BindAddr:          getenv("ALBUMSHARE_BIND_ADDR", ":6600"),
-		SSHHost:           sshHost,
-		SSHPath:           sshPath,
+		ResticRepository:  getenv("ALBUMSHARE_RESTIC_REPOSITORY", getenv("RESTIC_REPOSITORY", "sftp:scorpia:Backup/MEDIA/restic-music")),
+		ResticLibrary:     getenv("ALBUMSHARE_RESTIC_LIBRARY", "/mnt/nas/Music"),
+		ResticSnapshot:    getenv("ALBUMSHARE_RESTIC_SNAPSHOT", "latest"),
+		ResticHost:        lookupenv("ALBUMSHARE_RESTIC_HOST", "music-library"),
+		ResticTag:         lookupenv("ALBUMSHARE_RESTIC_TAG", "ok"),
 		ShareFolder:       shareFolder,
 		LocalAlbumBaseDir: getenv("ALBUMSHARE_LOCAL_ALBUM_BASE_DIR", filepath.Join(localShareRoot, shareFolder)),
 		PublicBaseURL:     getenv("ALBUMSHARE_PUBLIC_BASE_URL", strings.TrimRight(publicRootURL, "/")+"/"+shareFolder),
@@ -93,6 +144,14 @@ func LoadAPIConfig() APIConfig {
 
 func getenv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+// lookupenv is getenv, but a variable set empty stays empty.
+func lookupenv(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok {
 		return value
 	}
 	return fallback
@@ -139,15 +198,23 @@ func createClientConfigInteractively(path string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	mpdAddr, err := promptConfigValue(reader, "MPD address", DefaultClientMPDAddr)
+	engineAddr, err := promptConfigValue(reader, "Melody engine (socket path, or host:port)", DefaultClientEngineAddr())
 	if err != nil {
 		return nil, err
 	}
+	passwordFile := ""
+	if !strings.HasPrefix(engineAddr, "/") {
+		passwordFile, err = promptConfigValue(reader, "Engine password file", "")
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	values := map[string]string{
-		"ALBUMSHARE_API_HOST": apiHost,
-		"ALBUMSHARE_API_PORT": apiPort,
-		"ALBUMSHARE_MPD_ADDR": mpdAddr,
+		"ALBUMSHARE_API_HOST":             apiHost,
+		"ALBUMSHARE_API_PORT":             apiPort,
+		"ALBUMSHARE_ENGINE_ADDR":          engineAddr,
+		"ALBUMSHARE_ENGINE_PASSWORD_FILE": passwordFile,
 	}
 
 	if err := writeClientConfigFile(path, values); err != nil {
@@ -181,7 +248,8 @@ func writeClientConfigFile(path string, values map[string]string) error {
 		"# Environment variables override these values.",
 		"ALBUMSHARE_API_HOST=" + values["ALBUMSHARE_API_HOST"],
 		"ALBUMSHARE_API_PORT=" + values["ALBUMSHARE_API_PORT"],
-		"ALBUMSHARE_MPD_ADDR=" + values["ALBUMSHARE_MPD_ADDR"],
+		"ALBUMSHARE_ENGINE_ADDR=" + values["ALBUMSHARE_ENGINE_ADDR"],
+		"ALBUMSHARE_ENGINE_PASSWORD_FILE=" + values["ALBUMSHARE_ENGINE_PASSWORD_FILE"],
 		"",
 	}, "\n")
 

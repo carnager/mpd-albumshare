@@ -1,9 +1,22 @@
 package albumshare
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 )
+
+// AlbumDir is the folder that holds all of these files: the common
+// directory of their folders, so that one file gives its folder, not itself.
+func AlbumDir(files []string) string {
+	dirs := make([]string, 0, len(files))
+	for _, file := range files {
+		if dir := path.Dir(filepath.ToSlash(file)); dir != "." && dir != "/" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return CommonDir(dirs)
+}
 
 func CommonDir(paths []string) string {
 	if len(paths) == 0 {

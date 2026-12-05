@@ -31,20 +31,20 @@ func main() {
 		failf("load client config: %v", err)
 	}
 
-	fmt.Println("--- Local MPD Album Selector ---")
+	fmt.Println("--- Melody Album Selector ---")
 
-	mpdClient, err := albumshare.DialMPD(cfg.MPDAddr)
+	engine, err := albumshare.DialEngine(cfg.EngineAddr, cfg.EnginePassword)
 	if err != nil {
-		failf("could not connect to MPD at %s: %v", cfg.MPDAddr, err)
+		failf("could not connect to the Melody engine at %s: %v", cfg.EngineAddr, err)
 	}
-	defer mpdClient.Close()
+	defer engine.Close()
 
-	artists, err := mpdClient.List("albumartist")
+	artists, err := engine.AlbumArtists()
 	if err != nil {
 		failf("failed to fetch artist list: %v", err)
 	}
 	if len(artists) == 0 {
-		failf("no artists found in MPD library")
+		failf("the library of the engine at %s has no album artists", cfg.EngineAddr)
 	}
 
 	artist, err := resolveArtist(artists, *artistFlag, selectorMode)
@@ -52,34 +52,34 @@ func main() {
 		handleSelectionExit(err, "artist")
 	}
 
-	albumChoices, err := mpdClient.AlbumsByArtist(artist)
+	albumChoices, err := engine.AlbumsByArtist(artist)
 	if err != nil {
-		failf("failed to fetch albums for %q: %v", artist, err)
+		failf("failed to fetch albums for %q: %v", artist.Name, err)
 	}
 	if len(albumChoices) == 0 {
-		failf("no albums found for artist %q", artist)
+		failf("no albums found for artist %q", artist.Name)
 	}
 
-	selectedAlbum, err := resolveAlbumChoice(albumChoices, artist, *albumFlag, *dateFlag, selectorMode)
+	selectedAlbum, err := resolveAlbumChoice(albumChoices, artist.Name, *albumFlag, *dateFlag, selectorMode)
 	if err != nil {
 		handleSelectionExit(err, "album")
 	}
 
-	files, err := mpdClient.AlbumFiles(artist, selectedAlbum.AlbumName, selectedAlbum.Date)
+	files, err := engine.AlbumFiles(selectedAlbum)
 	if err != nil {
 		failf("failed to fetch album files for %q: %v", selectedAlbum.Label, err)
 	}
 	if len(files) == 0 {
-		failf("no FLAC files found for %q", selectedAlbum.Label)
+		failf("no files found for %q", selectedAlbum.Label)
 	}
 
-	commonDir := albumshare.CommonDir(files)
+	commonDir := albumshare.AlbumDir(files)
 	if commonDir == "" {
 		failf("could not determine a common directory for the selected album")
 	}
 
 	req := albumshare.ShareAlbumRequest{
-		Artist:    artist,
+		Artist:    artist.Name,
 		AlbumName: selectedAlbum.AlbumName,
 		Date:      selectedAlbum.Date,
 		CommonDir: commonDir,
@@ -101,7 +101,7 @@ func main() {
 	}
 	fmt.Println(clipboardMessage)
 
-	if err := albumshare.SendNotification("Album Share Complete", fmt.Sprintf("%q by %q is ready.\n%s", selectedAlbum.AlbumName, artist, resp.URL)); err != nil {
+	if err := albumshare.SendNotification("Album Share Complete", fmt.Sprintf("%q by %q is ready.\n%s", selectedAlbum.AlbumName, artist.Name, resp.URL)); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: desktop notification skipped: %v\n", err)
 	}
 }
@@ -115,19 +115,27 @@ func findAlbumChoice(choices []albumshare.AlbumChoice, label string) (albumshare
 	return albumshare.AlbumChoice{}, false
 }
 
-func resolveArtist(artists []string, requested string, selectorMode albumshare.SelectorMode) (string, error) {
+func resolveArtist(artists []albumshare.Artist, requested string, selectorMode albumshare.SelectorMode) (albumshare.Artist, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		return albumshare.ChooseItem("Select an Artist", artists, selectorMode)
+		names := make([]string, 0, len(artists))
+		for _, artist := range artists {
+			names = append(names, artist.Name)
+		}
+		chosen, err := albumshare.ChooseItem("Select an Artist", names, selectorMode)
+		if err != nil {
+			return albumshare.Artist{}, err
+		}
+		requested = chosen
 	}
 
 	for _, artist := range artists {
-		if strings.EqualFold(strings.TrimSpace(artist), requested) {
+		if strings.EqualFold(strings.TrimSpace(artist.Name), requested) {
 			return artist, nil
 		}
 	}
 
-	return "", fmt.Errorf("artist %q not found in MPD library", requested)
+	return albumshare.Artist{}, fmt.Errorf("artist %q not found in the library", requested)
 }
 
 func resolveAlbumChoice(choices []albumshare.AlbumChoice, artist, requestedAlbum, requestedDate string, selectorMode albumshare.SelectorMode) (albumshare.AlbumChoice, error) {
@@ -177,9 +185,9 @@ func findRequestedAlbumChoice(choices []albumshare.AlbumChoice, artist, requeste
 	switch len(matches) {
 	case 0:
 		if requestedDate == "" {
-			return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q not found in MPD library", requestedAlbum, artist)
+			return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q not found in the library", requestedAlbum, artist)
 		}
-		return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q with date %q not found in MPD library", requestedAlbum, artist, requestedDate)
+		return albumshare.AlbumChoice{}, fmt.Errorf("album %q by %q with date %q not found in the library", requestedAlbum, artist, requestedDate)
 	case 1:
 		return matches[0], nil
 	default:
